@@ -1,10 +1,10 @@
+import argparse
 import os
 import torch
+import onnx
 import numpy as np
 import onnxruntime as ort
-from pathlib import Path
-from transformers.convert_graph_to_onnx import convert
-from transformers import PreTrainedTokenizerFast
+from transformers import AutoTokenizer, AutoModel, PreTrainedTokenizerFast
 from sentence_transformers import SentenceTransformer, util
 
 
@@ -20,13 +20,54 @@ def mean_pooling(embeddings: np.ndarray, attention_mask: np.ndarray):
 
 if __name__ == "__main__":
 
-    # export to onnx
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--single-file",
+        action="store_true",
+        help="Inline all weights into a single .onnx file (larger file, no .onnx.data sidecar)",
+    )
+    args = parser.parse_args()
+
     output_dir = "models"
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir, exist_ok=False)
- 
+    os.makedirs(output_dir, exist_ok=True)
+
+    model_name = "jhgan/ko-sroberta-multitask"
     output_fpath = os.path.join(output_dir, "ko-sroberta-multitask.onnx")
-    convert(framework="pt", model="jhgan/ko-sroberta-multitask", output=Path(output_fpath), opset=12)
+
+    _tokenizer = AutoTokenizer.from_pretrained(model_name)
+    _model = AutoModel.from_pretrained(model_name)
+    _model.eval()
+
+    dummy = _tokenizer("테스트 문장입니다.", return_tensors="pt")
+    input_ids = dummy["input_ids"]
+    attention_mask = dummy["attention_mask"]
+
+    with torch.no_grad():
+        torch.onnx.export(
+            _model,
+            (input_ids, attention_mask),
+            output_fpath,
+            opset_version=12,
+            input_names=["input_ids", "attention_mask"],
+            output_names=["last_hidden_state", "pooler_output"],
+            dynamic_axes={
+                "input_ids": {0: "batch_size", 1: "sequence_length"},
+                "attention_mask": {0: "batch_size", 1: "sequence_length"},
+                "last_hidden_state": {0: "batch_size", 1: "sequence_length"},
+                "pooler_output": {0: "batch_size"},
+            },
+        )
+
+    if args.single_file:
+        model_proto = onnx.load(output_fpath)
+        # remove the .onnx.data sidecar if it exists
+        data_fpath = output_fpath + ".data"
+        onnx.save(model_proto, output_fpath, save_as_external_data=False)
+        if os.path.exists(data_fpath):
+            os.remove(data_fpath)
+        print(f"Exported single-file ONNX model to {output_fpath}")
+    else:
+        print(f"Exported ONNX model to {output_fpath} (with {output_fpath}.data)")
 
     # test run
     tokenizer = PreTrainedTokenizerFast.from_pretrained("jhgan/ko-sroberta-multitask")
@@ -52,11 +93,13 @@ if __name__ == "__main__":
     ]
 
     
+    onnx_inputs = {"input_ids", "attention_mask"}
+
     tokenized_corpus = tokenizer(corpus, return_tensors="pt", padding=True, truncation=True)
-    corpus_onnx = {k: v.cpu().detach().numpy() for k, v in tokenized_corpus.items()}
+    corpus_onnx = {k: v.cpu().detach().numpy() for k, v in tokenized_corpus.items() if k in onnx_inputs}
 
     tokenized_queries = tokenizer(queries, return_tensors="pt", padding=True, truncation=True)
-    queries_onnx = {k: v.cpu().detach().numpy() for k, v in tokenized_queries.items()}
+    queries_onnx = {k: v.cpu().detach().numpy() for k, v in tokenized_queries.items() if k in onnx_inputs}
 
     # run inference
     corpus_embeddings, pooled_corpus = session.run(None, corpus_onnx)
