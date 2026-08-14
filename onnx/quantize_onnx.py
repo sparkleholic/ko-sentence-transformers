@@ -18,16 +18,21 @@ def run_test(model_path, tokenizer, corpus, queries):
     session = ort.InferenceSession(model_path)
     onnx_inputs = {"input_ids", "attention_mask"}
 
+    # models exported without a pooling head expose only last_hidden_state,
+    # so pick the hidden states by name rather than unpacking positionally
+    output_names = [o.name for o in session.get_outputs()]
+    hidden_output = "last_hidden_state" if "last_hidden_state" in output_names else output_names[0]
+
     tokenized_corpus = tokenizer(corpus, return_tensors="pt", padding=True, truncation=True)
     corpus_onnx = {k: v.cpu().detach().numpy() for k, v in tokenized_corpus.items() if k in onnx_inputs}
 
     tokenized_queries = tokenizer(queries, return_tensors="pt", padding=True, truncation=True)
     queries_onnx = {k: v.cpu().detach().numpy() for k, v in tokenized_queries.items() if k in onnx_inputs}
 
-    corpus_embeddings, _ = session.run(None, corpus_onnx)
+    corpus_embeddings, = session.run([hidden_output], corpus_onnx)
     corpus_embeddings = mean_pooling(corpus_embeddings, corpus_onnx["attention_mask"])
 
-    query_embeddings, _ = session.run(None, queries_onnx)
+    query_embeddings, = session.run([hidden_output], queries_onnx)
     query_embeddings = mean_pooling(query_embeddings, queries_onnx["attention_mask"])
 
     return util.pytorch_cos_sim(query_embeddings, corpus_embeddings).cpu().numpy()
